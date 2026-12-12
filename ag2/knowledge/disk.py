@@ -6,12 +6,15 @@ import asyncio
 import contextlib
 import os
 import shutil
+import sys
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
+from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, NoopChangeSubscription, _normalize
 
 
@@ -132,6 +135,62 @@ class _DiskChangeSubscription:
             self._observer.join(timeout=2.0)
 
 
+def _is_within(path: Path, directory: Path) -> bool:
+    depth = len(directory.parts)
+    if len(path.parts) < depth:
+        return False
+    candidate = Path(*path.parts[:depth])
+    if str(candidate).casefold() == str(directory).casefold():
+        return True
+    # Compare filesystem identity as well, e.g. for equivalent Unicode spellings on macOS.
+    try:
+        return candidate.samefile(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _linux_mount_points() -> Generator[Path]:
+    # st_dev and ismount() cannot distinguish same-filesystem bind mounts.
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_bytes()
+    except OSError as exc:
+        raise PermissionError("Cannot verify filesystem mounts for a scoped knowledge mutation.") from exc
+    for line in mountinfo.split(b"\n"):
+        if not line:
+            continue
+        mount = line.split(b" ", 5)[4]
+        # mountinfo escapes whitespace and backslashes in path fields.
+        mount = mount.replace(b"\\040", b" ").replace(b"\\011", b"\t").replace(b"\\012", b"\n")
+        yield Path(os.fsdecode(mount.replace(b"\\134", b"\\")))
+
+
+def _crosses_mount(root: Path, target: Path, *, recursive: bool) -> bool:
+    if sys.platform == "linux":
+        return any(
+            len(mount.parts) > len(root.parts)
+            and _is_within(mount, root)
+            and (_is_within(target, mount) or (recursive and _is_within(mount, target)))
+            for mount in _linux_mount_points()
+        )
+
+    for ancestor in (target, *target.parents):
+        if ancestor == root:
+            break
+        if ancestor.is_mount():
+            return True
+    if recursive and target.is_dir():
+        pending = [target]
+        while pending:
+            for child in pending.pop().iterdir():
+                if child.is_symlink():
+                    continue
+                if child.is_mount():
+                    return True
+                if child.is_dir():
+                    pending.append(child)
+    return False
+
+
 class DiskKnowledgeStore:
     """Persistent KnowledgeStore backed by the local filesystem.
 
@@ -158,6 +217,17 @@ class DiskKnowledgeStore:
             raise ValueError(f"Path traversal blocked: {path}")
         return resolved
 
+    def _scoped_target(self, path: str, scope: KnowledgeMutationScope, *, recursive: bool = False) -> Path:
+        target = self._resolve(scope.check_path(path, recursive=recursive))
+        protected = self._resolve(scope.protected_path)
+        if _is_within(target, protected) or (recursive and _is_within(protected, target)):
+            raise PermissionError(scope._denial_message())
+        if _crosses_mount(self._root.resolve(), target, recursive=recursive):
+            raise PermissionError("Scoped knowledge mutations cannot cross mounts inside the store.")
+        if not recursive and target.is_file() and target.stat().st_nlink > 1:
+            raise PermissionError("Files with multiple hard links cannot be written through this tool.")
+        return target
+
     async def read(self, path: str) -> str | None:
         target = self._resolve(path)
         if not target.is_file():
@@ -165,7 +235,13 @@ class DiskKnowledgeStore:
         return target.read_bytes().decode("utf-8")
 
     async def write(self, path: str, content: str) -> None:
-        target = self._resolve(path)
+        self._write_target(self._resolve(path), content)
+
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        """Write a file after validating the resolved target against the mutation scope."""
+        self._write_target(self._scoped_target(path, scope), content)
+
+    def _write_target(self, target: Path, content: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content.encode("utf-8"))
 
@@ -192,7 +268,13 @@ class DiskKnowledgeStore:
             current = current.parent
 
     async def delete(self, path: str) -> None:
-        target = self._resolve(path)
+        self._delete_target(self._resolve(path))
+
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        """Delete a resolved subtree after checking the scope and mount boundaries."""
+        self._delete_target(self._scoped_target(path, scope, recursive=True))
+
+    def _delete_target(self, target: Path) -> None:
         if target.is_file():
             target.unlink()
         elif target.is_dir():

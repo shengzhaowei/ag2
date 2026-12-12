@@ -9,6 +9,7 @@ import json
 import sys
 from collections.abc import Awaitable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pytest
@@ -21,6 +22,7 @@ from ag2.knowledge import (
     DefaultBootstrap,
     DiskKnowledgeStore,
     EventLogWriter,
+    KnowledgeMutationScope,
     KnowledgePlugin,
     LockedKnowledgeStore,
     MemoryKnowledgeStore,
@@ -416,6 +418,26 @@ class TestDiskKnowledgeStore:
         await store.write("/test.txt", "hello")
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="requires a Linux /dev/shm mount")
+    async def test_scoped_mutations_stay_on_the_store_mount(self) -> None:
+        mount = Path("/dev/shm")
+        if not mount.is_mount():
+            pytest.skip("/dev/shm is not mounted")
+        root = mount.parent
+        scope = KnowledgeMutationScope("/log/")
+        with TemporaryDirectory(dir=mount) as tmp:
+            workspace = Path(tmp)
+            local_store = DiskKnowledgeStore(workspace)
+            await local_store.write_scoped("/notes/draft.md", "draft", scope=scope)
+            mounted_store = DiskKnowledgeStore(root)
+            note = "/" + (workspace / "notes/draft.md").relative_to(root).as_posix()
+            notes = "/" + (workspace / "notes").relative_to(root).as_posix()
+            with pytest.raises(PermissionError, match="cannot cross mounts inside the store"):
+                await mounted_store.write_scoped(note, "new", scope=scope)
+            with pytest.raises(PermissionError, match="cannot cross mounts inside the store"):
+                await mounted_store.delete_scoped(notes, scope=scope)
+            assert await local_store.read("/notes/draft.md") == "draft"
 
     async def test_read_preserves_line_endings(self, tmp_path: Path) -> None:
         store = DiskKnowledgeStore(str(tmp_path))
