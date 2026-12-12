@@ -4,7 +4,7 @@
 
 import json
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal, get_args, get_origin
 
 import pytest
 from openai.types.responses import (
@@ -31,6 +31,7 @@ from openai.types.responses.response_reasoning_item import Summary
 from ag2 import Context, MemoryStream
 from ag2.config.openai import OpenAIResponsesClient
 from ag2.config.openai.events import (
+    _IMAGE_GENERATION_MEDIA_TYPES,
     OpenAIReasoningEvent,
     OpenAIServerToolCallEvent,
     OpenAIServerToolResultEvent,
@@ -68,6 +69,17 @@ async def _process(output: Iterable[Any]) -> tuple[ModelResponse, list[BaseEvent
     context = Context(stream=stream)
     result = await client._process_response(response, context)
     return result, list(await stream.history.get_events())
+
+
+def test_image_generation_media_types_cover_openai_sdk_formats() -> None:
+    annotation = ImageGenerationCall.model_fields["output_format"].annotation
+    sdk_formats = {
+        value for member in get_args(annotation) if get_origin(member) is Literal for value in get_args(member)
+    }
+
+    assert sdk_formats, "Expected the OpenAI SDK to declare Literal image generation output formats"
+    missing = sdk_formats - _IMAGE_GENERATION_MEDIA_TYPES.keys()
+    assert not missing, f"Missing MIME types for OpenAI image generation formats: {sorted(missing)}"
 
 
 @pytest.mark.asyncio
@@ -565,6 +577,26 @@ class TestResultParts:
         [part] = result_event.result.parts
         assert isinstance(part, BinaryInput)
         assert part.media_type == media_type
+
+    async def test_image_generation_preserves_unknown_output_format(self) -> None:
+        # The API can return new values before the SDK adds them to its Literal.
+        image = ImageGenerationCall.model_construct(
+            id="ig_1",
+            status="completed",
+            type="image_generation_call",
+            result="YWJj",
+            output_format="avif",
+        )
+
+        response, events = await _process([image])
+
+        [_, result_event] = events
+        assert isinstance(result_event, OpenAIServerToolResultEvent)
+        [part] = result_event.result.parts
+        assert isinstance(part, BinaryInput)
+        assert part.media_type == "application/octet-stream"
+        assert response.files[0].data == part.data == b"abc"
+        assert response.files[0].metadata["output_format"] == "avif"
 
     async def test_image_generation_response_files_share_bytes(self) -> None:
         # Single-decode invariant: response.files reuses the bytes from the event,

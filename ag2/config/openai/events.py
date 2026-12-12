@@ -167,7 +167,8 @@ class OpenAIServerToolResultEvent(BuiltinToolResultEvent):
 
         elif isinstance(item, ImageGenerationCall) and item.result:
             name = IMAGE_GENERATION_TOOL_NAME
-            media_type = _IMAGE_GENERATION_MEDIA_TYPES.get(item.output_format or "png", "image/png")
+            output_format = "png" if item.output_format is None else item.output_format
+            media_type = _IMAGE_GENERATION_MEDIA_TYPES.get(output_format, "application/octet-stream")
             parts = [BinaryInput(b64decode(item.result), media_type=media_type, kind=BinaryType.IMAGE)]
             metadata = item.model_dump(exclude={"result", "status", "type"})
 
