@@ -18,10 +18,27 @@ from ag2.tools.final import tool
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from ._maintenance import _AggregationMiddlewareFactory, _CompactionMiddlewareFactory, _effective_store
+from ._mutation import KnowledgeMutationScope, _require_scoped_store
 from .base import KnowledgeStore
 from .bootstrap import DefaultBootstrap, StoreBootstrap
 from .config import KnowledgeConfig
+from .constants import LOG_PREFIX
 from .log import EventLogWriter
+
+
+async def _mutate_knowledge(store: KnowledgeStore, action: str, path: str, content: str) -> str:
+    scope = KnowledgeMutationScope(LOG_PREFIX)
+    try:
+        scoped = _require_scoped_store(store)
+        if action == "write":
+            if not content:
+                return "Error: content is required for write action."
+            await scoped.write_scoped(path, content, scope=scope)
+            return f"Written to {path}"
+        await scoped.delete_scoped(path, scope=scope)
+        return f"Deleted: {path}"
+    except PermissionError as exc:
+        return f"Error: {exc.strerror or exc}"
 
 
 class _KnowledgeTool:
@@ -32,17 +49,16 @@ class _KnowledgeTool:
             read   - Read file at path.
             write  - Write content to path.
             list   - List entries at path.
-            delete - Delete file at path.
+            delete - Delete entry at path.
+
+        The /log/ directory is read-only. Deleting the store root is not allowed.
         """
         store = _effective_store(ctx)
+        if action in ("write", "delete"):
+            return await _mutate_knowledge(store, action, path, content)
         if action == "read":
             result = await store.read(path)
             return result if result is not None else f"Not found: {path}"
-        elif action == "write":
-            if not content:
-                return "Error: content is required for write action."
-            await store.write(path, content)
-            return f"Written to {path}"
         elif action == "list":
             entries = await store.list(path)
             if not entries:
@@ -52,9 +68,6 @@ class _KnowledgeTool:
             if skill:
                 listing = f"{skill}\n---\n{listing}"
             return listing
-        elif action == "delete":
-            await store.delete(path)
-            return f"Deleted: {path}"
         return f"Unknown action: {action}. Available: read, write, list, delete."
 
 
